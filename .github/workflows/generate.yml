@@ -37,7 +37,11 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           VIDEO_TOPIC: ${{ inputs.topic }}
-        run: python main.py
+        run: |
+          python main.py
+          echo "Checking generated script..."
+          ls -la
+          test -f script.json
 
       - name: Generate Urdu voiceover and video
         env:
