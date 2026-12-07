@@ -2,12 +2,16 @@
 import os
 import json
 import sys
+import time
 from google import genai
 from google.genai import types
 
 
-def choose_model(client):
-    preferred = "gemini-3.5-flash-lite"
+def choose_models(client):
+    preferred = [
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
+    ]
 
     available = []
     for model in client.models.list():
@@ -17,13 +21,15 @@ def choose_model(client):
         if name and "generateContent" in actions:
             available.append(name.replace("models/", ""))
 
-    if preferred in available:
-        print(f"Using available model: {preferred}")
-        return preferred
+    selected = [m for m in preferred if m in available]
 
-    raise RuntimeError(
-        f"Model {preferred} unavailable. Available models: {available}"
-    )
+    if not selected:
+        raise RuntimeError(
+            f"No preferred model available. Available models: {available}"
+        )
+
+    print("Models to try:", selected)
+    return selected
 
 
 def generate_script(topic, language="Urdu"):
@@ -32,39 +38,69 @@ def generate_script(topic, language="Urdu"):
         raise RuntimeError("GEMINI_API_KEY GitHub Secret missing hai.")
 
     client = genai.Client(api_key=api_key)
-    model_name = choose_model(client)
 
     prompt = f"""
 Create an original YouTube Shorts script in {language}.
 Topic: {topic}
 Duration: about 45 seconds.
-Return ONLY valid JSON with these keys:
+Return ONLY valid JSON with keys:
 "title", "description", "narration", "scenes".
-"scenes" must be a list of objects with "visual_description"
-and "narration_part".
-Use natural Urdu narration and factual historical claims.
+"scenes" must be a list of objects containing
+"visual_description" and "narration_part".
+Use natural Urdu narration and factual claims.
 Do not include Markdown fences.
 """
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.7,
-        ),
-    )
+    models = choose_models(client)
+    last_error = None
 
-    if not response.text:
-        raise RuntimeError("Gemini ne empty response diya.")
+    for model_name in models:
+        for attempt in range(3):
+            try:
+                print(
+                    f"Trying {model_name}, attempt {attempt + 1}/3"
+                )
 
-    result = json.loads(response.text)
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.7,
+                    ),
+                )
 
-    for key in ["title", "description", "narration", "scenes"]:
-        if key not in result:
-            raise RuntimeError(f"AI response mein {key} missing hai.")
+                if not response.text:
+                    raise RuntimeError("Gemini returned an empty response.")
 
-    return result
+                result = json.loads(response.text)
+
+                for key in ["title", "description", "narration", "scenes"]:
+                    if key not in result:
+                        raise RuntimeError(f"Missing field: {key}")
+
+                return result
+
+            except Exception as error:
+                last_error = error
+                message = str(error)
+                print(f"Attempt failed: {type(error).__name__}: {message}")
+
+                temporary = any(
+                    code in message for code in
+                    ["503", "429", "500", "UNAVAILABLE", "RESOURCE_EXHAUSTED"]
+                )
+
+                if temporary and attempt < 2:
+                    time.sleep(10 * (attempt + 1))
+                    continue
+
+                if temporary:
+                    break
+
+                raise
+
+    raise RuntimeError(f"All model attempts failed. Last error: {last_error}")
 
 
 if __name__ == "__main__":
