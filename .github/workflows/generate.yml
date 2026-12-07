@@ -1,4 +1,5 @@
-name: Generate YouTube Script
+
+name: Generate Urdu YouTube Video
 
 on:
   workflow_dispatch:
@@ -24,7 +25,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install libraries
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Python libraries
         run: pip install -r requirements.txt
 
       - name: Generate AI script
@@ -32,4 +38,20 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           VIDEO_TOPIC: ${{ inputs.topic }}
         run: python main.py
-        
+
+      - name: Generate Urdu voiceover and video
+        env:
+          URDU_VOICE: ur-PK-UzmaNeural
+        run: python render_video.py
+
+      - name: Upload generated files
+        uses: actions/upload-artifact@v4
+        with:
+          name: urdu-youtube-video
+          path: |
+            output.mp4
+            voiceover.mp3
+            script.json
+          if-no-files-found: error
+          retention-days: 7
+          
