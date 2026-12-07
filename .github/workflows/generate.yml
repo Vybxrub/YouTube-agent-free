@@ -1,0 +1,35 @@
+name: Generate YouTube Script
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Video ka topic"
+        required: true
+        default: "Constantinople ki fatah"
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get project files
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install libraries
+        run: pip install -r requirements.txt
+
+      - name: Generate AI script
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          VIDEO_TOPIC: ${{ inputs.topic }}
+        run: python main.py
+        
