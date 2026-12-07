@@ -4,3 +4,5 @@ requests
 Pillow
 edge-tts
 moviepy
+arabic-reshaper
+python-bidi
