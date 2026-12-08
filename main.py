@@ -7,42 +7,52 @@ from google import genai
 from google.genai import types
 
 
+PREFERRED_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+]
+
+
 def choose_models(client):
-    preferred = [
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-    ]
+    available = []
 
     try:
-        available = []
         for model in client.models.list():
-            name = getattr(model, "name", "") or ""
+            name = (getattr(model, "name", "") or "").replace(
+                "models/", ""
+            )
             actions = getattr(model, "supported_actions", []) or []
 
             if name and (
-                "generateContent" in actions
-                or not actions
+                not actions or "generateContent" in actions
             ):
-                clean_name = name.replace("models/", "")
-                if "flash" in clean_name.lower():
-                    available.append(clean_name)
-
-        selected = [
-            model for model in preferred
-            if model in available
-        ]
-
-        if selected:
-            return selected
-
-        if available:
-            return available[:3]
+                available.append(name)
 
     except Exception as error:
-        print("Model listing unavailable:", str(error))
+        print("Model list unavailable:", str(error))
 
-    # Fallback: try common models directly.
-    return preferred
+    selected = [
+        name for name in PREFERRED_MODELS
+        if name in available
+    ]
+
+    # Try current preferred model names even if model listing fails.
+    if not selected and not available:
+        selected = PREFERRED_MODELS.copy()
+
+    # If preferred models are not listed, try other listed models.
+    if not selected and available:
+        selected = available
+
+    if not selected:
+        raise RuntimeError(
+            "No usable Gemini models found. Check your API key "
+            "and available models in Google AI Studio."
+        )
+
+    print("Models to try:", selected)
+    return selected
 
 
 def generate_script(topic, language="Urdu"):
@@ -56,56 +66,55 @@ def generate_script(topic, language="Urdu"):
     client = genai.Client(api_key=api_key)
 
     prompt = f"""
-You are a professional historical documentary writer
-and cinematic 3D scene planner.
+You are a professional Urdu YouTube documentary scriptwriter.
 
-USER TOPIC: {topic}
+VIDEO TOPIC: {topic}
 LANGUAGE: {language}
-VIDEO LENGTH: approximately 45-60 seconds.
+DURATION: approximately 45-60 seconds.
 
-STRICT REQUIREMENTS:
-1. Stay focused on the exact user topic.
-2. If the topic is historical, write factual history.
-3. Never replace history with motivational content.
-4. Write natural, easy-to-understand Urdu narration.
-5. Use Urdu script for narration, not Roman Urdu.
-6. Make 6 separate cinematic scenes.
-7. Every visual_description must be in English.
-8. Describe realistic 3D historical environments,
-   characters, clothing, architecture, lighting,
-   atmosphere, camera movement and composition.
-9. Avoid modern objects in historical scenes.
-10. Each narration_part must match its scene.
-11. Keep the complete narration close to 45-60 seconds.
-12. Do not claim that images have already been generated.
-13. Do not include copyrighted characters or imitate a
-    living artist's exact style.
+IMPORTANT:
+- Stay strictly on the requested topic.
+- If the topic is historical, explain real historical events.
+- Do not invent dates, quotations, people, or facts.
+- Write narration in natural Urdu script, not Roman Urdu.
+- Make the opening engaging and the ending memorable.
+- Create exactly 6 scenes in chronological or logical order.
+- Each visual_description must be in English.
+- Visuals should describe cinematic, realistic historical or
+  documentary imagery suitable for vertical 9:16 video.
+- Each narration_part must be in Urdu script.
+- narration must contain the complete narration in scene order.
+- Do not include Markdown fences or extra text.
 
-Return ONLY valid JSON in this exact structure:
+Return valid JSON with exactly these keys:
+"title", "description", "narration", "scenes"
+
+Each scene must contain:
+"visual_description", "narration_part"
+
+Example structure:
 {{
-  "title": "Urdu video title",
-  "description": "Urdu video description",
-  "narration": "Complete Urdu voiceover",
+  "title": "عنوان",
+  "description": "ویڈیو کی تفصیل",
+  "narration": "مکمل اردو وائس اوور",
   "scenes": [
     {{
-      "visual_description": "Detailed English cinematic 3D visual prompt",
-      "narration_part": "Urdu narration for this scene"
+      "visual_description": "Cinematic documentary image...",
+      "narration_part": "اردو وائس اوور کا حصہ"
     }}
   ]
 }}
-
-No Markdown fences. No text outside JSON.
 """
 
     models = choose_models(client)
     last_error = None
 
     for model_name in models:
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 print(
                     f"Trying {model_name}, "
-                    f"attempt {attempt + 1}/3"
+                    f"attempt {attempt + 1}/2"
                 )
 
                 response = client.models.generate_content(
@@ -113,7 +122,7 @@ No Markdown fences. No text outside JSON.
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        temperature=0.4,
+                        temperature=0.5,
                     ),
                 )
 
@@ -131,79 +140,91 @@ No Markdown fences. No text outside JSON.
 
                 for key in required:
                     if key not in result:
-                        raise ValueError(
+                        raise RuntimeError(
                             f"Missing field: {key}"
                         )
 
                 if not isinstance(result["scenes"], list):
-                    raise ValueError(
+                    raise RuntimeError(
                         "'scenes' must be a list."
                     )
 
                 if not result["scenes"]:
-                    raise ValueError(
+                    raise RuntimeError(
                         "Gemini returned no scenes."
                     )
 
-                for index, scene in enumerate(
-                    result["scenes"], start=1
-                ):
-                    if not isinstance(scene, dict):
-                        raise ValueError(
-                            f"Scene {index} is invalid."
-                        )
-
+                for index, scene in enumerate(result["scenes"]):
                     for key in [
                         "visual_description",
                         "narration_part"
                     ]:
-                        if not isinstance(
-                            scene.get(key), str
-                        ) or not scene[key].strip():
-                            raise ValueError(
-                                f"Scene {index}: "
-                                f"missing {key}."
+                        if not isinstance(scene.get(key), str):
+                            raise RuntimeError(
+                                f"Scene {index + 1}: "
+                                f"missing or invalid {key}"
                             )
 
-                if not result["narration"].strip():
-                    raise ValueError(
-                        "Narration is empty."
+                if not isinstance(result["narration"], str):
+                    raise RuntimeError(
+                        "'narration' must be text."
                     )
 
+                print("SUCCESS: Script generated.")
+                print("Model used:", model_name)
+                print("Scenes:", len(result["scenes"]))
                 return result
 
             except Exception as error:
                 last_error = error
                 message = str(error)
-
                 print(
-                    f"Attempt failed: "
+                    f"Model {model_name} failed: "
                     f"{type(error).__name__}: {message}"
                 )
 
-                temporary_codes = [
-                    "429", "500", "502", "503",
-                    "504", "UNAVAILABLE",
-                    "RESOURCE_EXHAUSTED"
-                ]
+                upper_message = message.upper()
 
-                temporary = any(
-                    code in message.upper()
-                    for code in temporary_codes
+                model_unavailable = any(
+                    term in upper_message
+                    for term in [
+                        "404",
+                        "NOT_FOUND",
+                        "MODEL_NOT_FOUND",
+                        "UNSUPPORTED",
+                    ]
                 )
 
-                if temporary and attempt < 2:
-                    time.sleep(5 * (attempt + 1))
-                    continue
+                temporary = any(
+                    term in upper_message
+                    for term in [
+                        "429",
+                        "500",
+                        "503",
+                        "UNAVAILABLE",
+                        "RESOURCE_EXHAUSTED",
+                        "INTERNAL",
+                    ]
+                )
 
-                if temporary:
+                if model_unavailable:
+                    print("Trying the next model...")
                     break
 
-                # Try another model if this model fails.
+                if temporary and attempt == 0:
+                    print("Temporary error; waiting 5 seconds...")
+                    time.sleep(5)
+                    continue
+
+                # Do not hide invalid keys or other configuration errors.
+                if not temporary:
+                    raise
+
                 break
 
     raise RuntimeError(
-        f"Script generation failed. Last error: {last_error}"
+        "All attempted Gemini models failed. "
+        f"Last error: {last_error}"
     )
 
 
@@ -211,18 +232,12 @@ if __name__ == "__main__":
     topic = os.environ.get(
         "VIDEO_TOPIC",
         "Constantinople ki fatah"
-    ).strip()
-
-    if not topic:
-        print("ERROR: Video topic khaali hai.")
-        sys.exit(1)
+    )
 
     try:
         result = generate_script(topic)
 
-        with open(
-            "script.json", "w", encoding="utf-8"
-        ) as file:
+        with open("script.json", "w", encoding="utf-8") as file:
             json.dump(
                 result,
                 file,
@@ -232,11 +247,8 @@ if __name__ == "__main__":
 
         print("SUCCESS: script.json saved.")
         print("Title:", result["title"])
-        print("Scenes:", len(result["scenes"]))
 
     except Exception as error:
-        print(
-            f"ERROR: {type(error).__name__}: {error}"
-        )
+        print(f"ERROR: {type(error).__name__}: {error}")
         sys.exit(1)
-        
+                    
