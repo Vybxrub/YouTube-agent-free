@@ -3,6 +3,7 @@ import os
 import re
 import json
 import html
+import base64
 import asyncio
 import shutil
 import subprocess
@@ -23,6 +24,7 @@ SCENE_DIR = "scene_cards"
 ATTRIBUTION_FILE = "image_attributions.txt"
 
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+APINEX_IMAGE_API = "https://api.apinex.bond/v1/images/generations"
 
 STOP_WORDS = {
     "with", "from", "that", "this", "their", "there",
@@ -31,13 +33,12 @@ STOP_WORDS = {
     "dramatic", "atmosphere", "composition", "image",
     "historical", "beautiful", "high", "quality",
     "wide", "angle", "view", "showing", "shows",
-    "3d", "realistic", "render", "rendered",
+    "3d", "render", "rendered", "portrait", "vertical",
 }
 
 
 def urdu_shape(text):
-    text = str(text)
-    return get_display(arabic_reshaper.reshape(text))
+    return get_display(arabic_reshaper.reshape(str(text)))
 
 
 def get_font(size, bold=False):
@@ -86,7 +87,138 @@ def search_query(description, title):
     return " ".join(words[:6])
 
 
+def generate_apinex_image(description, title, index):
+    """Try APInex image generation for a limited number of scenes."""
+
+    try:
+        limit = max(
+            0, int(os.environ.get("APINEX_IMAGE_LIMIT", "1"))
+        )
+    except ValueError:
+        limit = 1
+
+    if index > limit:
+        return None, None
+
+    api_key = os.environ.get("APINEX_API_KEY", "").strip()
+    model = os.environ.get(
+        "APINEX_IMAGE_MODEL", "free/nano-banana-2"
+    ).strip()
+
+    if not api_key:
+        print("APInex skipped: APINEX_API_KEY secret is missing.")
+        return None, None
+
+    prompt = (
+        "Create one historically grounded cinematic documentary still. "
+        f"Video topic: {title}. Scene: {description}. "
+        "Show a clear visual moment relevant to this scene. "
+        "Use historically plausible clothing, architecture, tools "
+        "and materials. Vertical 9:16 composition, photorealistic "
+        "cinematic lighting, natural colors, detailed environment. "
+        "No text, captions, logos or watermark."
+    )
+
+    try:
+        print(
+            f"Trying APInex image generation for scene {index} "
+            f"using model {model}..."
+        )
+
+        response = requests.post(
+            APINEX_IMAGE_API,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "prompt": prompt,
+                "size": "1024x1792",
+                "aspect_ratio": "9:16",
+                "response_format": "b64_json",
+                "n": 1,
+            },
+            timeout=150,
+        )
+
+        if not response.ok:
+            # Never print the API key in logs.
+            body = response.text.replace(
+                api_key, "[REDACTED]"
+            )[:350]
+
+            print(
+                f"APInex request failed: HTTP "
+                f"{response.status_code}. Response: {body}"
+            )
+            return None, None
+
+        payload = response.json()
+        data = payload.get("data") or []
+
+        if not data or not isinstance(data[0], dict):
+            print("APInex returned no image data.")
+            return None, None
+
+        item = data[0]
+        encoded = item.get("b64_json")
+
+        if encoded:
+            image_bytes = base64.b64decode(
+                encoded, validate=True
+            )
+        elif item.get("url"):
+            image_response = requests.get(
+                item["url"], timeout=60
+            )
+            image_response.raise_for_status()
+            image_bytes = image_response.content
+        else:
+            print("APInex response has no usable image.")
+            return None, None
+
+        os.makedirs(SCENE_DIR, exist_ok=True)
+
+        path = os.path.join(
+            SCENE_DIR, f"apinex_{index:02d}.png"
+        )
+
+        with open(path, "wb") as file:
+            file.write(image_bytes)
+
+        with Image.open(path) as image:
+            image.verify()
+
+        print(
+            f"APInex image generated successfully for scene {index}."
+        )
+
+        return path, {
+            "query": f"AI-generated scene image: {description}",
+            "source": "Generated through APInex image API",
+            "artist": "AI-generated",
+            "license": "Review APInex/model terms before publishing",
+        }
+
+    except Exception as error:
+        print(
+            f"APInex image error for scene {index}: "
+            f"{type(error).__name__}: {error}"
+        )
+        return None, None
+
+
 def find_commons_image(description, title, index):
+    # First try APInex for the configured test image limit.
+    image_path, attribution = generate_apinex_image(
+        description, title, index
+    )
+
+    if image_path:
+        return image_path, attribution
+
+    # If APInex is unavailable, try Wikimedia Commons.
     queries = [
         search_query(description, title),
         search_query(title, ""),
@@ -113,20 +245,22 @@ def find_commons_image(description, title, index):
                 COMMONS_API,
                 params=params,
                 headers={
-                    "User-Agent":
-                    "UrduDocumentaryVideoBuilder/1.0"
+                    "User-Agent": "UrduDocumentaryVideoBuilder/1.1"
                 },
                 timeout=25,
             )
             response.raise_for_status()
-            data = response.json()
 
-            pages = data.get("query", {}).get("pages", {})
+            pages = response.json().get(
+                "query", {}
+            ).get("pages", {})
+
             if not pages:
                 continue
 
             for page in pages.values():
                 infos = page.get("imageinfo", [])
+
                 if not infos:
                     continue
 
@@ -135,18 +269,21 @@ def find_commons_image(description, title, index):
 
                 if not mime.startswith("image/"):
                     continue
+
                 if mime in ("image/svg+xml", "image/tiff"):
                     continue
 
-                image_url = info.get("thumburl") or info.get("url")
+                image_url = (
+                    info.get("thumburl") or info.get("url")
+                )
+
                 if not image_url:
                     continue
 
                 image_response = requests.get(
                     image_url,
                     headers={
-                        "User-Agent":
-                        "UrduDocumentaryVideoBuilder/1.0"
+                        "User-Agent": "UrduDocumentaryVideoBuilder/1.1"
                     },
                     timeout=40,
                 )
@@ -159,20 +296,24 @@ def find_commons_image(description, title, index):
                 with open(source_path, "wb") as file:
                     file.write(image_response.content)
 
-                # Verify the downloaded file is a readable image.
                 with Image.open(source_path) as test_image:
                     test_image.verify()
 
                 metadata = info.get("extmetadata", {})
+
                 artist = clean_metadata(
                     metadata.get("Artist", {}).get("value", "")
                 )
+
                 license_name = clean_metadata(
                     metadata.get("LicenseShortName", {}).get(
                         "value", "License not listed"
                     )
                 )
-                source_page = info.get("descriptionurl", image_url)
+
+                source_page = info.get(
+                    "descriptionurl", image_url
+                )
 
                 return source_path, {
                     "query": query,
@@ -183,145 +324,118 @@ def find_commons_image(description, title, index):
 
         except Exception as error:
             print(
-                f"Image search failed for scene {index}, "
-                f"query '{query}': {error}"
+                f"Commons search failed for scene {index}, "
+                f"query '{query}': "
+                f"{type(error).__name__}: {error}"
             )
 
     return None, None
 
 
 def make_fallback_image(title, description, index):
-    # Used only when a suitable downloadable image cannot be found.
-    image = Image.new("RGB", (WIDTH, HEIGHT), (15, 25, 43))
-    draw = ImageDraw.Draw(image)
-
-    for y in range(HEIGHT):
-        shade = int(22 + 32 * y / HEIGHT)
-        draw.line(
-            (0, y, WIDTH, y),
-            fill=(12, shade, min(75, shade + 18)),
-        )
-
-    for radius in range(180, 20, -25):
-        draw.ellipse(
-            (
-                WIDTH // 2 - radius,
-                650 - radius,
-                WIDTH // 2 + radius,
-                650 + radius,
-            ),
-            outline=(65, 88, 105),
-            width=3,
-        )
-
-    draw.rectangle(
-        (50, 60, WIDTH - 50, HEIGHT - 60),
-        outline=(210, 174, 102),
-        width=4,
+    # Only used when APInex and Commons both fail.
+    image = Image.new(
+        "RGB", (WIDTH, HEIGHT), (18, 25, 35)
     )
 
-    label_font = get_font(42)
-    title_font = get_font(62, bold=True)
+    draw = ImageDraw.Draw(image)
+
+    draw.rectangle(
+        (45, 45, WIDTH - 45, HEIGHT - 45),
+        outline=(80, 91, 104),
+        width=3,
+    )
+
+    label_font = get_font(34)
+    title_font = get_font(48, bold=True)
 
     draw.text(
-        (WIDTH // 2, 300),
+        (WIDTH // 2, 110),
         urdu_shape(f"منظر {index}"),
         font=label_font,
-        fill=(236, 194, 115),
+        fill=(230, 201, 150),
         anchor="mm",
     )
 
-    safe_title = str(title)[:100]
+    safe_title = str(title).strip()[:100]
+
     draw.multiline_text(
-        (WIDTH // 2, 1000),
+        (WIDTH // 2, HEIGHT // 2),
         urdu_shape(safe_title),
         font=title_font,
         fill="white",
         anchor="mm",
         align="center",
-        spacing=24,
+        spacing=20,
     )
 
     path = os.path.join(
         SCENE_DIR, f"scene_{index:02d}.jpg"
     )
-    image.save(path, quality=94)
+
+    image.save(path, quality=92)
     return path
 
 
 def make_scene_card(source_path, title, index):
-    if source_path:
-        with Image.open(source_path) as original:
-            image = ImageOps.exif_transpose(original).convert("RGB")
-            image = ImageOps.fit(
-                image,
-                (WIDTH, HEIGHT),
-                method=Image.Resampling.LANCZOS,
-            )
-    else:
+    if not source_path:
         return make_fallback_image(title, "", index)
 
-    # Dark overlays help protect text readability.
-    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    with Image.open(source_path) as original:
+        image = ImageOps.exif_transpose(
+            original
+        ).convert("RGB")
+
+        image = ImageOps.fit(
+            image,
+            (WIDTH, HEIGHT),
+            method=Image.Resampling.LANCZOS,
+        )
+
+    # Reserve the bottom area for subtitles.
+    overlay = Image.new(
+        "RGBA", image.size, (0, 0, 0, 0)
+    )
+
     draw = ImageDraw.Draw(overlay)
 
     draw.rectangle(
-        (0, 0, WIDTH, 145),
-        fill=(0, 0, 0, 100),
-    )
-    draw.rectangle(
-        (0, HEIGHT - 260, WIDTH, HEIGHT),
-        fill=(0, 0, 0, 115),
+        (0, 0, WIDTH, 105),
+        fill=(0, 0, 0, 90),
     )
 
     image = Image.alpha_composite(
         image.convert("RGBA"), overlay
     )
+
     draw = ImageDraw.Draw(image)
 
-    label_font = get_font(32)
-    title_font = get_font(39)
-
     draw.text(
-        (WIDTH // 2, 78),
+        (WIDTH // 2, 53),
         urdu_shape(f"منظر {index}"),
-        font=label_font,
-        fill=(242, 203, 133),
+        font=get_font(28),
+        fill=(242, 211, 160),
         anchor="mm",
-    )
-
-    # Keep the title relatively small instead of covering the scene.
-    title_text = str(title).strip()
-    if len(title_text) > 65:
-        title_text = title_text[:62] + "..."
-
-    draw.multiline_text(
-        (WIDTH // 2, HEIGHT - 155),
-        urdu_shape(title_text),
-        font=title_font,
-        fill=(255, 255, 255),
-        anchor="mm",
-        align="center",
-        spacing=12,
-        stroke_width=1,
-        stroke_fill=(0, 0, 0, 220),
     )
 
     path = os.path.join(
         SCENE_DIR, f"scene_{index:02d}.jpg"
     )
+
     image.convert("RGB").save(path, quality=94)
     return path
 
 
 async def create_voice(narration):
+    # Keep the existing Urdu voice unchanged.
     voice = os.environ.get(
         "URDU_VOICE", "ur-PK-UzmaNeural"
     )
+
     communicate = edge_tts.Communicate(
-        narration,
-        voice=voice,
+        narration, voice=voice
     )
+
     await communicate.save(VOICE_FILE)
 
 
@@ -339,6 +453,7 @@ def get_audio_duration(path):
     )
 
     duration = float(result.stdout.strip())
+
     if duration <= 0:
         raise RuntimeError("Audio duration invalid hai.")
 
@@ -347,6 +462,7 @@ def get_audio_duration(path):
 
 def srt_time(seconds):
     total_ms = max(0, round(seconds * 1000))
+
     hours, remainder = divmod(total_ms, 3600000)
     minutes, remainder = divmod(remainder, 60000)
     secs, milliseconds = divmod(remainder, 1000)
@@ -359,15 +475,21 @@ def srt_time(seconds):
 
 def write_subtitles(narration, duration):
     words = narration.split()
+
     if not words:
-        raise RuntimeError("Narration se subtitles nahi ban sakin.")
+        raise RuntimeError(
+            "Narration se subtitles nahi ban sakin."
+        )
 
     chunks = [
         " ".join(words[i:i + 6])
         for i in range(0, len(words), 6)
     ]
 
-    weights = [len(chunk.split()) for chunk in chunks]
+    weights = [
+        len(chunk.split()) for chunk in chunks
+    ]
+
     total_words = sum(weights)
     cursor = 0.0
 
@@ -411,14 +533,21 @@ def write_attributions(items):
 
 
 def escape_filter_path(path):
-    return os.path.abspath(path).replace("\\", "/").replace(":", r"\:")
+    return (
+        os.path.abspath(path)
+        .replace("\\", "/")
+        .replace(":", r"\:")
+    )
 
 
 def render_video(cards, scene_weights, duration):
     if not cards:
-        raise RuntimeError("Video ke liye koi scene nahi mila.")
+        raise RuntimeError(
+            "Video ke liye koi scene nahi mila."
+        )
 
     total_weight = sum(scene_weights) or len(cards)
+
     scene_durations = [
         duration * weight / total_weight
         for weight in scene_weights
@@ -436,7 +565,7 @@ def render_video(cards, scene_weights, duration):
             "-i", card,
         ]
 
-        drift = 8 if index % 2 == 0 else -8
+        drift = 6 if index % 2 == 0 else -6
 
         filters.append(
             f"[{index}:v]"
@@ -449,23 +578,27 @@ def render_video(cards, scene_weights, duration):
             f"d=1:s={WIDTH}x{HEIGHT}:fps={FPS},"
             f"trim=duration={seconds:.4f},"
             "setpts=PTS-STARTPTS,setsar=1,"
-            f"format=yuv420p[v{index}]"
+            "format=yuv420p"
+            f"[v{index}]"
         )
 
     joined = "".join(
-        f"[v{index}]" for index in range(len(cards))
+        f"[v{index}]"
+        for index in range(len(cards))
     )
 
     filters.append(
         f"{joined}concat=n={len(cards)}:v=1:a=0[base]"
     )
 
-    subtitle_path = escape_filter_path(SUBTITLE_FILE)
+    subtitle_path = escape_filter_path(
+        SUBTITLE_FILE
+    )
 
     filters.append(
         f"[base]subtitles='{subtitle_path}':"
-        "force_style='FontName=Noto Sans Arabic,"
-        "FontSize=22,Alignment=2,MarginV=145,"
+        "force_style='FontName=Noto Naskh Arabic,"
+        "FontSize=24,Alignment=2,MarginV=155,"
         "Outline=2,Shadow=1,"
         "PrimaryColour=&H00FFFFFF,"
         "OutlineColour=&H00000000'[vout]"
@@ -481,7 +614,7 @@ def render_video(cards, scene_weights, duration):
         "-t", f"{duration:.3f}",
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-crf", "22",
+        "-crf", "21",
         "-c:a", "aac",
         "-b:a", "192k",
         "-pix_fmt", "yuv420p",
@@ -512,16 +645,22 @@ def main():
     title = str(
         script.get("title", "Urdu Documentary")
     ).strip()
+
     narration = str(
         script.get("narration", "")
     ).strip()
+
     scenes = script.get("scenes", [])
 
     if not narration:
-        raise RuntimeError("script.json mein narration khaali hai.")
+        raise RuntimeError(
+            "script.json mein narration khaali hai."
+        )
 
     if not isinstance(scenes, list):
-        raise RuntimeError("script.json ka scenes field list nahi hai.")
+        raise RuntimeError(
+            "script.json ka scenes field list nahi hai."
+        )
 
     if not scenes:
         scenes = [{
@@ -529,39 +668,53 @@ def main():
             "narration_part": narration,
         }]
 
+    # Remove old scene cards before generating new ones.
+    if os.path.isdir(SCENE_DIR):
+        shutil.rmtree(SCENE_DIR)
+
     os.makedirs(SCENE_DIR, exist_ok=True)
 
     cards = []
     weights = []
     attributions = []
 
-    for index, scene in enumerate(scenes, start=1):
+    for index, scene in enumerate(
+        scenes, start=1
+    ):
         if not isinstance(scene, dict):
             scene = {}
 
         visual = str(
             scene.get("visual_description", title)
         ).strip()
+
         scene_text = str(
             scene.get("narration_part", "")
         ).strip()
 
-        print(f"Preparing scene {index}/{len(scenes)}")
+        print(
+            f"Preparing scene {index}/{len(scenes)}"
+        )
 
         source_path, attribution = find_commons_image(
             visual, title, index
         )
 
         if source_path:
-            print(f"Free image found for scene {index}")
+            print(
+                f"Image source ready for scene {index}."
+            )
         else:
             print(
-                f"WARNING: Scene {index} ke liye image nahi mili; "
-                "fallback card banega."
+                f"WARNING: No image found for scene {index}; "
+                "using fallback card."
             )
 
-        card = make_scene_card(source_path, title, index)
-        cards.append(card)
+        cards.append(
+            make_scene_card(
+                source_path, title, index
+            )
+        )
 
         weights.append(
             max(1, len(scene_text.split()))
@@ -576,19 +729,23 @@ def main():
     asyncio.run(create_voice(narration))
 
     duration = get_audio_duration(VOICE_FILE)
+
     print(f"Voice duration: {duration:.1f} seconds")
 
     write_subtitles(narration, duration)
 
-    print("Rendering video with motion and Urdu subtitles...")
+    print(
+        "Rendering video with smooth motion and Urdu subtitles..."
+    )
+
     render_video(cards, weights, duration)
 
-    if not os.path.isfile(OUTPUT_FILE):
-        raise RuntimeError("output.mp4 nahi bani.")
-
-    if os.path.getsize(OUTPUT_FILE) < 100000:
+    if (
+        not os.path.isfile(OUTPUT_FILE)
+        or os.path.getsize(OUTPUT_FILE) < 100000
+    ):
         raise RuntimeError(
-            "output.mp4 bohat chhoti hai; rendering check karo."
+            "output.mp4 nahi bani ya bohat chhoti hai."
         )
 
     print(f"SUCCESS: {OUTPUT_FILE} created.")
@@ -601,6 +758,8 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        print(f"ERROR: {type(error).__name__}: {error}")
+        print(
+            f"ERROR: {type(error).__name__}: {error}"
+        )
         raise
     
