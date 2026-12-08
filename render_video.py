@@ -1,13 +1,14 @@
 
 import os
-import json
-import asyncio
-import subprocess
-import shutil
 import re
-import textwrap
+import json
+import html
+import asyncio
+import shutil
+import subprocess
+import requests
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 import edge_tts
 import arabic_reshaper
 from bidi.algorithm import get_display
@@ -15,19 +16,23 @@ from bidi.algorithm import get_display
 
 WIDTH, HEIGHT = 1080, 1920
 FPS = 25
-OUTPUT = "output.mp4"
 VOICE_FILE = "voiceover.mp3"
 SUBTITLE_FILE = "subtitles.srt"
+OUTPUT_FILE = "output.mp4"
 SCENE_DIR = "scene_cards"
+ATTRIBUTION_FILE = "image_attributions.txt"
 
-BG_COLORS = [
-    (16, 28, 48),
-    (35, 24, 48),
-    (18, 42, 52),
-    (46, 31, 22),
-    (25, 35, 60),
-    (32, 28, 40),
-]
+COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+
+STOP_WORDS = {
+    "with", "from", "that", "this", "their", "there",
+    "cinematic", "realistic", "ultra", "detailed",
+    "scene", "shot", "camera", "lighting", "style",
+    "dramatic", "atmosphere", "composition", "image",
+    "historical", "beautiful", "high", "quality",
+    "wide", "angle", "view", "showing", "shows",
+    "3d", "realistic", "render", "rendered",
+}
 
 
 def urdu_shape(text):
@@ -35,8 +40,15 @@ def urdu_shape(text):
     return get_display(arabic_reshaper.reshape(text))
 
 
-def get_font(size):
-    candidates = [
+def get_font(size, bold=False):
+    candidates = []
+
+    if bold:
+        candidates.append(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        )
+
+    candidates += [
         "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -44,167 +56,279 @@ def get_font(size):
     ]
 
     for path in candidates:
-        if os.path.exists(path):
+        if os.path.isfile(path):
             try:
                 return ImageFont.truetype(path, size)
             except OSError:
-                pass
+                continue
 
     return ImageFont.load_default()
 
 
-def wrap_words(text, max_chars=24):
-    words = str(text).split()
-    lines = []
-    current = ""
-
-    for word in words:
-        trial = f"{current} {word}".strip()
-        if len(trial) > max_chars and current:
-            lines.append(current)
-            current = word
-        else:
-            current = trial
-
-    if current:
-        lines.append(current)
-
-    return "\n".join(lines)
+def clean_metadata(value):
+    value = re.sub(r"<[^>]+>", " ", str(value or ""))
+    return html.unescape(value).strip()
 
 
-def make_scene_card(title, description, index):
-    os.makedirs(SCENE_DIR, exist_ok=True)
+def search_query(description, title):
+    text = f"{description} {title}".lower()
+    text = re.sub(r"[^a-z0-9 ]", " ", text)
 
-    image = Image.new("RGB", (WIDTH, HEIGHT), BG_COLORS[index % len(BG_COLORS)])
+    words = []
+    for word in text.split():
+        if (
+            len(word) > 3
+            and word not in STOP_WORDS
+            and word not in words
+        ):
+            words.append(word)
+
+    return " ".join(words[:6])
+
+
+def find_commons_image(description, title, index):
+    queries = [
+        search_query(description, title),
+        search_query(title, ""),
+    ]
+
+    for query in queries:
+        if not query:
+            continue
+
+        try:
+            params = {
+                "action": "query",
+                "format": "json",
+                "generator": "search",
+                "gsrsearch": query,
+                "gsrnamespace": 6,
+                "gsrlimit": 8,
+                "prop": "imageinfo",
+                "iiprop": "url|extmetadata",
+                "iiurlwidth": 1600,
+            }
+
+            response = requests.get(
+                COMMONS_API,
+                params=params,
+                headers={
+                    "User-Agent":
+                    "UrduDocumentaryVideoBuilder/1.0"
+                },
+                timeout=25,
+            )
+            response.raise_for_status()
+            data = response.json()
+
+            pages = data.get("query", {}).get("pages", {})
+            if not pages:
+                continue
+
+            for page in pages.values():
+                infos = page.get("imageinfo", [])
+                if not infos:
+                    continue
+
+                info = infos[0]
+                mime = info.get("mime", "")
+
+                if not mime.startswith("image/"):
+                    continue
+                if mime in ("image/svg+xml", "image/tiff"):
+                    continue
+
+                image_url = info.get("thumburl") or info.get("url")
+                if not image_url:
+                    continue
+
+                image_response = requests.get(
+                    image_url,
+                    headers={
+                        "User-Agent":
+                        "UrduDocumentaryVideoBuilder/1.0"
+                    },
+                    timeout=40,
+                )
+                image_response.raise_for_status()
+
+                source_path = os.path.join(
+                    SCENE_DIR, f"source_{index:02d}.img"
+                )
+
+                with open(source_path, "wb") as file:
+                    file.write(image_response.content)
+
+                # Verify the downloaded file is a readable image.
+                with Image.open(source_path) as test_image:
+                    test_image.verify()
+
+                metadata = info.get("extmetadata", {})
+                artist = clean_metadata(
+                    metadata.get("Artist", {}).get("value", "")
+                )
+                license_name = clean_metadata(
+                    metadata.get("LicenseShortName", {}).get(
+                        "value", "License not listed"
+                    )
+                )
+                source_page = info.get("descriptionurl", image_url)
+
+                return source_path, {
+                    "query": query,
+                    "source": source_page,
+                    "artist": artist or "Not listed",
+                    "license": license_name,
+                }
+
+        except Exception as error:
+            print(
+                f"Image search failed for scene {index}, "
+                f"query '{query}': {error}"
+            )
+
+    return None, None
+
+
+def make_fallback_image(title, description, index):
+    # Used only when a suitable downloadable image cannot be found.
+    image = Image.new("RGB", (WIDTH, HEIGHT), (15, 25, 43))
     draw = ImageDraw.Draw(image)
 
-    # Decorative cinematic frame
-    margin = 55
-    draw.rounded_rectangle(
-        (margin, margin, WIDTH - margin, HEIGHT - margin),
-        radius=35,
-        outline=(218, 177, 92),
+    for y in range(HEIGHT):
+        shade = int(22 + 32 * y / HEIGHT)
+        draw.line(
+            (0, y, WIDTH, y),
+            fill=(12, shade, min(75, shade + 18)),
+        )
+
+    for radius in range(180, 20, -25):
+        draw.ellipse(
+            (
+                WIDTH // 2 - radius,
+                650 - radius,
+                WIDTH // 2 + radius,
+                650 + radius,
+            ),
+            outline=(65, 88, 105),
+            width=3,
+        )
+
+    draw.rectangle(
+        (50, 60, WIDTH - 50, HEIGHT - 60),
+        outline=(210, 174, 102),
         width=4,
     )
 
-    # Scene number
-    label_font = get_font(38)
-    title_font = get_font(68)
-    desc_font = get_font(48)
+    label_font = get_font(42)
+    title_font = get_font(62, bold=True)
 
     draw.text(
-        (WIDTH // 2, 180),
-        urdu_shape(f"منظر {index + 1}"),
+        (WIDTH // 2, 300),
+        urdu_shape(f"منظر {index}"),
         font=label_font,
-        fill=(235, 194, 112),
+        fill=(236, 194, 115),
         anchor="mm",
-        direction="rtl",
     )
 
-    # Main title
-    title_lines = wrap_words(title, 20)
+    safe_title = str(title)[:100]
     draw.multiline_text(
-        (WIDTH // 2, 570),
-        urdu_shape(title_lines),
+        (WIDTH // 2, 1000),
+        urdu_shape(safe_title),
+        font=title_font,
+        fill="white",
+        anchor="mm",
+        align="center",
+        spacing=24,
+    )
+
+    path = os.path.join(
+        SCENE_DIR, f"scene_{index:02d}.jpg"
+    )
+    image.save(path, quality=94)
+    return path
+
+
+def make_scene_card(source_path, title, index):
+    if source_path:
+        with Image.open(source_path) as original:
+            image = ImageOps.exif_transpose(original).convert("RGB")
+            image = ImageOps.fit(
+                image,
+                (WIDTH, HEIGHT),
+                method=Image.Resampling.LANCZOS,
+            )
+    else:
+        return make_fallback_image(title, "", index)
+
+    # Dark overlays help protect text readability.
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    draw.rectangle(
+        (0, 0, WIDTH, 145),
+        fill=(0, 0, 0, 100),
+    )
+    draw.rectangle(
+        (0, HEIGHT - 260, WIDTH, HEIGHT),
+        fill=(0, 0, 0, 115),
+    )
+
+    image = Image.alpha_composite(
+        image.convert("RGBA"), overlay
+    )
+    draw = ImageDraw.Draw(image)
+
+    label_font = get_font(32)
+    title_font = get_font(39)
+
+    draw.text(
+        (WIDTH // 2, 78),
+        urdu_shape(f"منظر {index}"),
+        font=label_font,
+        fill=(242, 203, 133),
+        anchor="mm",
+    )
+
+    # Keep the title relatively small instead of covering the scene.
+    title_text = str(title).strip()
+    if len(title_text) > 65:
+        title_text = title_text[:62] + "..."
+
+    draw.multiline_text(
+        (WIDTH // 2, HEIGHT - 155),
+        urdu_shape(title_text),
         font=title_font,
         fill=(255, 255, 255),
         anchor="mm",
         align="center",
-        spacing=25,
-        direction="rtl",
+        spacing=12,
+        stroke_width=1,
+        stroke_fill=(0, 0, 0, 220),
     )
 
-    # Scene description
-    desc_lines = wrap_words(description, 25)
-    draw.multiline_text(
-        (WIDTH // 2, 1050),
-        urdu_shape(desc_lines),
-        font=desc_font,
-        fill=(220, 226, 235),
-        anchor="mm",
-        align="center",
-        spacing=22,
-        direction="rtl",
+    path = os.path.join(
+        SCENE_DIR, f"scene_{index:02d}.jpg"
     )
-
-    # Bottom accent
-    draw.line(
-        (WIDTH // 2 - 120, 1500, WIDTH // 2 + 120, 1500),
-        fill=(218, 177, 92),
-        width=5,
-    )
-
-    path = os.path.join(SCENE_DIR, f"scene_{index + 1:02d}.png")
-    image.save(path)
+    image.convert("RGB").save(path, quality=94)
     return path
 
 
-def srt_timestamp(seconds):
-    milliseconds = int(round(seconds * 1000))
-    hours = milliseconds // 3600000
-    milliseconds %= 3600000
-    minutes = milliseconds // 60000
-    milliseconds %= 60000
-    secs = milliseconds // 1000
-    milliseconds %= 1000
-
-    return (
-        f"{hours:02}:{minutes:02}:{secs:02},"
-        f"{milliseconds:03}"
+async def create_voice(narration):
+    voice = os.environ.get(
+        "URDU_VOICE", "ur-PK-UzmaNeural"
     )
-
-
-def split_subtitle_text(text, max_words=7):
-    words = str(text).split()
-    chunks = []
-
-    for start in range(0, len(words), max_words):
-        chunks.append(" ".join(words[start:start + max_words]))
-
-    return chunks or [""]
-
-
-def make_subtitles(narration, duration, scene_parts):
-    # Divide narration into readable chunks.
-    chunks = split_subtitle_text(narration, 7)
-    if not chunks:
-        return
-
-    # Approximate timings based on text length.
-    weights = [max(1, len(chunk.split())) for chunk in chunks]
-    total_weight = sum(weights)
-
-    cursor = 0.0
-    entries = []
-
-    for chunk, weight in zip(chunks, weights):
-        start = cursor
-        cursor += duration * weight / total_weight
-        end = min(duration, cursor)
-
-        entries.append((start, end, chunk))
-
-    with open(SUBTITLE_FILE, "w", encoding="utf-8") as f:
-        for i, (start, end, text) in enumerate(entries, 1):
-            f.write(f"{i}\n")
-            f.write(
-                f"{srt_timestamp(start)} --> "
-                f"{srt_timestamp(end)}\n"
-            )
-            f.write(text + "\n\n")
-
-
-async def make_voice(text):
-    voice = os.environ.get("URDU_VOICE", "ur-PK-UzmaNeural")
-    communicate = edge_tts.Communicate(text, voice)
+    communicate = edge_tts.Communicate(
+        narration,
+        voice=voice,
+    )
     await communicate.save(VOICE_FILE)
 
 
 def get_audio_duration(path):
     result = subprocess.run(
         [
-            "ffprobe",
-            "-v", "error",
+            "ffprobe", "-v", "error",
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
             path,
@@ -214,97 +338,190 @@ def get_audio_duration(path):
         text=True,
     )
 
-    return max(1.0, float(result.stdout.strip()))
+    duration = float(result.stdout.strip())
+    if duration <= 0:
+        raise RuntimeError("Audio duration invalid hai.")
+
+    return duration
+
+
+def srt_time(seconds):
+    total_ms = max(0, round(seconds * 1000))
+    hours, remainder = divmod(total_ms, 3600000)
+    minutes, remainder = divmod(remainder, 60000)
+    secs, milliseconds = divmod(remainder, 1000)
+
+    return (
+        f"{hours:02}:{minutes:02}:{secs:02},"
+        f"{milliseconds:03}"
+    )
+
+
+def write_subtitles(narration, duration):
+    words = narration.split()
+    if not words:
+        raise RuntimeError("Narration se subtitles nahi ban sakin.")
+
+    chunks = [
+        " ".join(words[i:i + 6])
+        for i in range(0, len(words), 6)
+    ]
+
+    weights = [len(chunk.split()) for chunk in chunks]
+    total_words = sum(weights)
+    cursor = 0.0
+
+    with open(
+        SUBTITLE_FILE, "w", encoding="utf-8"
+    ) as file:
+        for number, (chunk, weight) in enumerate(
+            zip(chunks, weights), start=1
+        ):
+            start = cursor
+            cursor += duration * weight / total_words
+            end = min(duration, cursor)
+
+            file.write(f"{number}\n")
+            file.write(
+                f"{srt_time(start)} --> {srt_time(end)}\n"
+            )
+            file.write(chunk + "\n\n")
+
+
+def write_attributions(items):
+    with open(
+        ATTRIBUTION_FILE, "w", encoding="utf-8"
+    ) as file:
+        file.write(
+            "Image sources and licence information\n"
+            "Review each source and its licence before reuse.\n\n"
+        )
+
+        if not items:
+            file.write(
+                "No external images were downloaded.\n"
+            )
+
+        for index, item in enumerate(items, start=1):
+            file.write(f"Scene {index}\n")
+            file.write(f"Search: {item['query']}\n")
+            file.write(f"Source: {item['source']}\n")
+            file.write(f"Artist: {item['artist']}\n")
+            file.write(f"Licence: {item['license']}\n\n")
 
 
 def escape_filter_path(path):
     return os.path.abspath(path).replace("\\", "/").replace(":", r"\:")
 
 
-def render_video(cards, duration):
+def render_video(cards, scene_weights, duration):
     if not cards:
-        raise RuntimeError("Koi scene card generate nahi hui.")
+        raise RuntimeError("Video ke liye koi scene nahi mila.")
 
-    # Give each scene an equal share of the narration duration.
-    scene_duration = duration / len(cards)
-    filter_parts = []
+    total_weight = sum(scene_weights) or len(cards)
+    scene_durations = [
+        duration * weight / total_weight
+        for weight in scene_weights
+    ]
+
     inputs = []
+    filters = []
 
-    for i, card in enumerate(cards):
-        inputs.extend(["-loop", "1", "-framerate", str(FPS), "-i", card])
+    for index, (card, seconds) in enumerate(
+        zip(cards, scene_durations)
+    ):
+        inputs += [
+            "-loop", "1",
+            "-framerate", str(FPS),
+            "-i", card,
+        ]
 
-        frames = max(1, int(scene_duration * FPS))
-        # Subtle alternating pan direction and slow zoom.
-        if i % 2 == 0:
-            x_expr = "iw/2-(iw/zoom/2)+8*sin(on/35)"
-        else:
-            x_expr = "iw/2-(iw/zoom/2)-8*sin(on/35)"
+        drift = 8 if index % 2 == 0 else -8
 
-        filter_parts.append(
-            f"[{i}:v]"
-            f"scale=1200:2134,"
-            f"zoompan=z='min(zoom+0.0007,1.08)':"
-            f"x='{x_expr}':"
-            f"y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
-            f"setsar=1,format=yuv420p[v{i}]"
+        filters.append(
+            f"[{index}:v]"
+            "scale=1200:2134:force_original_aspect_ratio=increase,"
+            "crop=1200:2134,"
+            "zoompan="
+            "z='min(zoom+0.0005,1.10)':"
+            f"x='iw/2-(iw/zoom/2)+{drift}*sin(on/45)':"
+            "y='ih/2-(ih/zoom/2)':"
+            f"d=1:s={WIDTH}x{HEIGHT}:fps={FPS},"
+            f"trim=duration={seconds:.4f},"
+            "setpts=PTS-STARTPTS,setsar=1,"
+            f"format=yuv420p[v{index}]"
         )
 
-    concat_inputs = "".join(f"[v{i}]" for i in range(len(cards)))
-    filter_parts.append(
-        f"{concat_inputs}concat=n={len(cards)}:v=1:a=0[base]"
+    joined = "".join(
+        f"[v{index}]" for index in range(len(cards))
     )
 
-    # Burn Urdu subtitles into the video.
+    filters.append(
+        f"{joined}concat=n={len(cards)}:v=1:a=0[base]"
+    )
+
     subtitle_path = escape_filter_path(SUBTITLE_FILE)
-    filter_parts.append(
+
+    filters.append(
         f"[base]subtitles='{subtitle_path}':"
-        f"force_style='FontName=DejaVu Sans,"
-        f"FontSize=22,Alignment=2,MarginV=150,"
-        f"Outline=2,Shadow=1,"
-        f"PrimaryColour=&H00FFFFFF,"
-        f"OutlineColour=&H00000000'[vout]"
+        "force_style='FontName=Noto Sans Arabic,"
+        "FontSize=22,Alignment=2,MarginV=145,"
+        "Outline=2,Shadow=1,"
+        "PrimaryColour=&H00FFFFFF,"
+        "OutlineColour=&H00000000'[vout]"
     )
 
     command = [
         "ffmpeg", "-y",
         *inputs,
         "-i", VOICE_FILE,
-        "-filter_complex", ";".join(filter_parts),
+        "-filter_complex", ";".join(filters),
         "-map", "[vout]",
         "-map", f"{len(cards)}:a",
-        "-t", str(duration),
+        "-t", f"{duration:.3f}",
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-crf", "23",
+        "-crf", "22",
         "-c:a", "aac",
         "-b:a", "192k",
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
-        OUTPUT,
+        OUTPUT_FILE,
     ]
 
     subprocess.run(command, check=True)
 
 
 def main():
-    if not os.path.exists("script.json"):
+    if not os.path.isfile("script.json"):
         raise FileNotFoundError(
             "script.json nahi mili. Pehle main.py run karo."
         )
 
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        raise RuntimeError("FFmpeg aur ffprobe installed hone chahiye.")
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg installed nahi hai.")
 
-    with open("script.json", "r", encoding="utf-8") as f:
-        script = json.load(f)
+    if not shutil.which("ffprobe"):
+        raise RuntimeError("ffprobe installed nahi hai.")
 
-    title = script.get("title", "Urdu Documentary")
-    narration = script.get("narration", "").strip()
+    with open(
+        "script.json", "r", encoding="utf-8"
+    ) as file:
+        script = json.load(file)
+
+    title = str(
+        script.get("title", "Urdu Documentary")
+    ).strip()
+    narration = str(
+        script.get("narration", "")
+    ).strip()
     scenes = script.get("scenes", [])
 
     if not narration:
         raise RuntimeError("script.json mein narration khaali hai.")
+
+    if not isinstance(scenes, list):
+        raise RuntimeError("script.json ka scenes field list nahi hai.")
 
     if not scenes:
         scenes = [{
@@ -312,27 +529,78 @@ def main():
             "narration_part": narration,
         }]
 
-    # Create separate scene cards.
+    os.makedirs(SCENE_DIR, exist_ok=True)
+
     cards = []
-    for i, scene in enumerate(scenes):
-        description = scene.get("visual_description", title)
-        cards.append(make_scene_card(title, description, i))
+    weights = []
+    attributions = []
 
-    # Generate narration.
-    asyncio.run(make_voice(narration))
+    for index, scene in enumerate(scenes, start=1):
+        if not isinstance(scene, dict):
+            scene = {}
+
+        visual = str(
+            scene.get("visual_description", title)
+        ).strip()
+        scene_text = str(
+            scene.get("narration_part", "")
+        ).strip()
+
+        print(f"Preparing scene {index}/{len(scenes)}")
+
+        source_path, attribution = find_commons_image(
+            visual, title, index
+        )
+
+        if source_path:
+            print(f"Free image found for scene {index}")
+        else:
+            print(
+                f"WARNING: Scene {index} ke liye image nahi mili; "
+                "fallback card banega."
+            )
+
+        card = make_scene_card(source_path, title, index)
+        cards.append(card)
+
+        weights.append(
+            max(1, len(scene_text.split()))
+        )
+
+        if attribution:
+            attributions.append(attribution)
+
+    write_attributions(attributions)
+
+    print("Creating Urdu voiceover...")
+    asyncio.run(create_voice(narration))
+
     duration = get_audio_duration(VOICE_FILE)
+    print(f"Voice duration: {duration:.1f} seconds")
 
-    # Generate Urdu subtitle file and render.
-    make_subtitles(
-        narration,
-        duration,
-        [s.get("narration_part", "") for s in scenes],
-    )
+    write_subtitles(narration, duration)
 
-    render_video(cards, duration)
-    print(f"SUCCESS: {OUTPUT} created; duration={duration:.1f}s")
+    print("Rendering video with motion and Urdu subtitles...")
+    render_video(cards, weights, duration)
+
+    if not os.path.isfile(OUTPUT_FILE):
+        raise RuntimeError("output.mp4 nahi bani.")
+
+    if os.path.getsize(OUTPUT_FILE) < 100000:
+        raise RuntimeError(
+            "output.mp4 bohat chhoti hai; rendering check karo."
+        )
+
+    print(f"SUCCESS: {OUTPUT_FILE} created.")
+    print(f"Duration: {duration:.1f} seconds")
+    print(f"Scenes: {len(cards)}")
+    print(f"Image credits: {ATTRIBUTION_FILE}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        print(f"ERROR: {type(error).__name__}: {error}")
+        raise
     
